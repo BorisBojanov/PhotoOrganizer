@@ -10,6 +10,7 @@ import logging
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from config import HASH_ALGORITHM, HASH_CHUNK_SIZE
 from models import FileRecord
@@ -34,17 +35,24 @@ DATE_SOURCE_RANK = {
 COPY_SUFFIX = re.compile(r"\(\d+\)$")
 
 
-def compute_hash(record: FileRecord) -> str:
+def hash_file(path: Path) -> str:
     """
     Hash a file's content in chunks so a 4 GB video
-    never gets loaded into RAM all at once.
+    never gets loaded into RAM all at once. Raises OSError, which is the
+    caller's problem: the organizer wants to know, the hashing phase wants to
+    record it on the file's own row.
     """
     hasher = hashlib.new(HASH_ALGORITHM)
+    with open(path, "rb") as f:
+        while chunk := f.read(HASH_CHUNK_SIZE):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def compute_hash(record: FileRecord) -> str:
+    """Hash one record's file, noting any failure on the record itself."""
     try:
-        with open(record.path, "rb") as f:
-            while chunk := f.read(HASH_CHUNK_SIZE):
-                hasher.update(chunk)
-        return hasher.hexdigest()
+        return hash_file(record.path)
     except OSError as e:
         record.errors.append(f"Hashing failed: {e}")
         return ""

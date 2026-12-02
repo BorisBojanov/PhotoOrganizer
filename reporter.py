@@ -113,6 +113,8 @@ def _status(r: FileRecord, dry_run: bool) -> str:
         return "corrupted"
     if r.is_duplicate:
         return "duplicate"
+    if r.already_present:
+        return "already_present"
     if r.was_copied:
         return "copied"
     if dry_run and r.destination:

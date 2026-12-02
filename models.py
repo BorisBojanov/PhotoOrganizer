@@ -33,6 +33,7 @@ class FileRecord:
     # Output
     destination: Optional[Path] = None
     was_copied: bool = False
+    already_present: bool = False  # an earlier run had already copied it there
 
     # Errors encountered during processing
     errors: list = field(default_factory=list)

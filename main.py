@@ -69,6 +69,14 @@ def parse_args() -> argparse.Namespace:
              "and video integrity is not checked.",
     )
     parser.add_argument(
+        "--resume-verify",
+        action="store_true",
+        help="When the destination already holds files from an interrupted "
+             "run, compare file contents to decide what is already there, "
+             "instead of size and timestamp. Exact, but reads the whole "
+             "destination tree.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=min(8, os.cpu_count() or 4),
@@ -164,7 +172,8 @@ def main():
     # and the copy order, so it is the only place that knows the denominator.
     from organizer import organize
 
-    organize(records, args.destination, args.dry_run)
+    organize(records, args.destination, args.dry_run,
+             verify_resume=args.resume_verify)
 
     from reporter import write_report, write_duplicates_report
 

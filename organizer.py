@@ -14,6 +14,7 @@ import shutil
 import unicodedata
 from pathlib import Path
 from config import MONTH_NAMES, UNKNOWN_DATE_FOLDER
+from duplicates import hash_file
 from models import FileRecord
 from progress import Progress
 from datetime import datetime
@@ -42,28 +43,110 @@ def collision_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def resolve_collision(target: Path, claimed: dict[Path, set[str]]) -> Path:
-    """
-    Return a target that collides with nothing already on disk NOR anything
-    claimed earlier this run, appending _1, _2, ... if needed. `claimed` maps
-    each destination folder to the collision_keys taken so far; it is seeded
-    from the folder's real contents on first use, and works the same in
-    dry-run mode (nothing on disk is required).
-    """
-    names = claimed.get(target.parent)
-    if names is None:
-        names = ({collision_key(p.name) for p in target.parent.iterdir()}
-                 if target.parent.exists() else set())
-        claimed[target.parent] = names
+# Two seconds of slack on the timestamp comparison: FAT and exFAT only store
+# mtime to the nearest two seconds, so an exact match cannot be required of a
+# destination drive that might be formatted either way.
+RESUME_MTIME_SLACK = 2
 
-    candidate = target
-    counter = 1
-    while collision_key(candidate.name) in names:
-        candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
-        counter += 1
 
-    names.add(collision_key(candidate.name))
-    return candidate
+def same_file(source: Path, target: Path, verify_hash: bool = False) -> bool:
+    """
+    True if `target` already holds a copy of `source`.
+
+    shutil.copy2 carries size and mtime across, so a match on both means the
+    file sitting there is this very copy, put there by an earlier run. A copy
+    that was interrupted part-written has a different size, so it fails the
+    test and gets recopied under a counter instead of being trusted.
+
+    `verify_hash` reads both files in full instead. Exact, and the price is
+    reading the whole destination tree.
+    """
+    try:
+        s = source.stat()
+        t = target.stat()
+    except OSError:
+        return False
+
+    if s.st_size != t.st_size:
+        return False
+
+    if verify_hash:
+        try:
+            return hash_file(source) == hash_file(target)
+        except OSError:
+            return False
+
+    return abs(s.st_mtime - t.st_mtime) <= RESUME_MTIME_SLACK
+
+
+class TargetRegistry:
+    """
+    Picks the destination name for every file a run copies, and recognizes the
+    files an interrupted run already copied.
+
+    Two different things can be holding a name, and they need opposite
+    answers:
+
+    - A name *this run* has already used is a real collision — two different
+      source files both want it — so the newcomer gets a _1, _2, ... counter
+      and nothing is ever overwritten.
+    - A name that was *already on disk* when the run started may well be this
+      very file, copied before the interruption. Treating that as a collision
+      is what made the aborted 2026-08-05 run unresumable: a second attempt
+      would have put a _1 copy beside all 22,411 files it had finished. So the
+      file on disk is compared against the source, and a match means this one
+      is done.
+
+    Works the same in dry-run mode: nothing has to be written for the registry
+    to keep two sources from claiming one name.
+    """
+
+    def __init__(self, verify_hash: bool = False):
+        self.verify_hash = verify_hash
+        self._on_disk: dict[Path, set[str]] = {}
+        self._claimed: dict[Path, set[str]] = {}
+
+    def _sets(self, folder: Path) -> tuple[set[str], set[str]]:
+        """Names on disk in `folder` before this run, and names it has taken."""
+        if folder not in self._on_disk:
+            self._on_disk[folder] = (
+                {collision_key(p.name) for p in folder.iterdir()}
+                if folder.exists() else set()
+            )
+            self._claimed[folder] = set()
+        return self._on_disk[folder], self._claimed[folder]
+
+    def resolve(self, target: Path, source: Path) -> tuple[Path, bool]:
+        """Return (final_target, already_present) for copying `source`."""
+        on_disk, claimed = self._sets(target.parent)
+
+        stepped_over = []
+        candidate = target
+        counter = 1
+        while True:
+            key = collision_key(candidate.name)
+            if key not in claimed:
+                if key not in on_disk:
+                    if stepped_over:
+                        # Something was already sitting where this file wanted
+                        # to go, and it is not this file. Usually a new source
+                        # file colliding with an older run's output -- but it
+                        # is also what a part-written file from an interrupted
+                        # copy looks like, so say so rather than leaving a
+                        # possibly truncated file in the tree unmentioned.
+                        logging.info(
+                            f"{', '.join(stepped_over)} already taken by a "
+                            f"different file; copying {source.name} as "
+                            f"{candidate.name}"
+                        )
+                    claimed.add(key)
+                    return candidate, False
+                if same_file(source, candidate, self.verify_hash):
+                    claimed.add(key)
+                    return candidate, True
+                stepped_over.append(candidate.name)
+            candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
+            counter += 1
 
 def is_copyable(r: FileRecord) -> bool:
     """A file gets copied if it exists, is healthy, and isn't a duplicate."""
@@ -97,32 +180,39 @@ def sidecar_destination(sidecar_path: Path, media_source: Path, media_target: Pa
 
 
 def copy_sidecar(sidecar_path: Path, media_source: Path, media_target: Path,
-                 claimed: dict[Path, set[str]], marker: str = "",
-                 dry_run: bool = False) -> Path:
-    """Copy a sidecar next to its media file's destination."""
-    sidecar_target = resolve_collision(
+                 registry: "TargetRegistry", marker: str = "",
+                 dry_run: bool = False) -> tuple[Path, bool]:
+    """
+    Copy a sidecar next to its media file's destination.
+
+    Returns (target, already_present). A run can be interrupted between a
+    media file and its sidecar, so the two are resolved independently: a
+    resumed run may well copy a sidecar next to a media file it skips.
+    """
+    sidecar_target, already_present = registry.resolve(
         sidecar_destination(sidecar_path, media_source, media_target, marker),
-        claimed,
+        sidecar_path,
     )
-    if not dry_run:
+    if not already_present and not dry_run:
         shutil.copy2(sidecar_path, sidecar_target)
-    return sidecar_target
+    return sidecar_target, already_present
 
 
-def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = False):
+def organize(records: list[FileRecord], destination_root: Path,
+             dry_run: bool = False, verify_resume: bool = False):
     """
     Organize files based on their date taken.
+
+    Safe to point at a destination an interrupted run left behind: files that
+    are already in place are recognized and skipped, so a run that dies 94% of
+    the way through costs the remaining 6% instead of the whole tree.
     """
     copied = 0
-    skipped_dup = 0
-    skipped_bad = 0
+    already = 0
+    would_copy = 0
+    sidecars = 0
+    sidecars_present = 0
 
-    
-    # to_copy = sorted(
-    #     (r for r in records if r.exists and not r.is_duplicate
-    #      and not r.is_corrupted and r.size_bytes > 0),
-    #     key=lambda r: (r.date_taken is None, r.date_taken or 0)
-    #     )
     to_copy = sorted(filter(is_copyable, records), key=date_sort_key)
 
     skipped_dup = sum(1 for r in records if r.is_duplicate)
@@ -130,9 +220,15 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
         if not r.exists or r.is_corrupted or r.size_bytes == 0
     )
 
-    would_copy = 0
-    sidecars = 0
-    claimed: dict[Path, set[str]] = {}  # collision registry for this run
+    registry = TargetRegistry(verify_hash=verify_resume)
+
+    if destination_root.exists() and any(destination_root.iterdir()):
+        how = ("comparing file contents" if verify_resume
+               else "comparing size and timestamp")
+        logging.info(
+            f"Destination is not empty: anything an earlier run already "
+            f"copied there will be recognized and skipped ({how})"
+        )
 
     # This phase's own denominator: only the files that actually get copied.
     # `records` includes duplicates and corrupted files that are skipped here,
@@ -144,22 +240,17 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
     for record in to_copy:
         try:
             target_path = build_destination(record, destination_root)
-            final_target = resolve_collision(target_path, claimed)
-            record.destination = final_target  # Store the destination path in the record
+            final_target, already_present = registry.resolve(target_path,
+                                                             record.path)
+            record.destination = final_target      # where it is, or will be
+            record.already_present = already_present
 
-            if dry_run:
+            if already_present:
+                already += 1
+                logging.debug(f"Already in place, skipping {final_target}")
+            elif dry_run:
                 would_copy += 1
                 logging.info(f"DRY RUN: Would copy {record.path} to {final_target}")
-                if record.sidecar_path:
-                    sidecar_target = copy_sidecar(
-                        record.sidecar_path, record.path, final_target,
-                        claimed, dry_run=True,
-                    )
-                    sidecars += 1
-                    logging.info(
-                        f"DRY RUN: Would copy sidecar {record.sidecar_path} "
-                        f"to {sidecar_target}"
-                    )
             else:
                 final_target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(record.path, final_target) # copy2 preserves timestamps
@@ -167,13 +258,23 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
                 copied += 1
                 logging.info(f"Copied {record.path} to {final_target}")
 
-                if record.sidecar_path:
-                    sidecar_target = copy_sidecar(
-                        record.sidecar_path, record.path, final_target, claimed
-                    )
+            # Deliberately outside the branch above: a run can be interrupted
+            # between a media file and its sidecar, so a file that is already
+            # in place can still be missing the sidecar that belongs beside it.
+            if record.sidecar_path:
+                sidecar_target, sidecar_present = copy_sidecar(
+                    record.sidecar_path, record.path, final_target,
+                    registry, dry_run=dry_run,
+                )
+                if sidecar_present:
+                    sidecars_present += 1
+                    logging.debug(f"Sidecar already in place: {sidecar_target}")
+                else:
                     sidecars += 1
+                    verb = ("DRY RUN: Would copy sidecar" if dry_run
+                            else "Copied sidecar")
                     logging.info(
-                        f"Copied sidecar {record.sidecar_path} to {sidecar_target}")
+                        f"{verb} {record.sidecar_path} to {sidecar_target}")
         finally:
             # finally: a failure on one file must not freeze the ETA
             progress.advance(record.size_bytes)
@@ -182,10 +283,14 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
 
     # Duplicates aren't copied, but their sidecars may hold context the kept
     # copy's sidecar doesn't (e.g. a different Takeout album), so park them
-    # next to the kept copy with a .dupN marker.
+    # next to the kept copy with a .dupN marker. The N follows scan order,
+    # which is stable for an unchanged source tree, so a resumed run lands on
+    # the same names; if it ever does not, same_file() sees a different file
+    # under the name and the newcomer takes a counter rather than clobbering.
     dest_by_source = {r.path: r.destination for r in to_copy if r.destination}
     dup_sidecar_counts = {}
     dup_sidecars = 0
+    dup_sidecars_present = 0
     for record in records:
         if not (record.is_duplicate and record.sidecar_path and record.duplicate_of):
             continue
@@ -195,10 +300,15 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
         n = dup_sidecar_counts.get(record.duplicate_of, 0) + 1
         dup_sidecar_counts[record.duplicate_of] = n
 
-        sidecar_target = copy_sidecar(
+        sidecar_target, sidecar_present = copy_sidecar(
             record.sidecar_path, record.path, kept_destination,
-            claimed, marker=f".dup{n}", dry_run=dry_run,
+            registry, marker=f".dup{n}", dry_run=dry_run,
         )
+        if sidecar_present:
+            dup_sidecars_present += 1
+            logging.debug(f"Duplicate's sidecar already in place: {sidecar_target}")
+            continue
+
         dup_sidecars += 1
         if dry_run:
             logging.info(
@@ -223,4 +333,12 @@ def organize(records: list[FileRecord], destination_root: Path, dry_run: bool = 
             f"sidecars: {sidecars}, "
             f"skipped duplicates: {skipped_dup}, skipped problematic: {skipped_bad}, "
             f"duplicate sidecars preserved: {dup_sidecars}"
+        )
+
+    # Only worth a line when there was something to resume.
+    resumed_sidecars = sidecars_present + dup_sidecars_present
+    if already or resumed_sidecars:
+        logging.info(
+            f"Resumed: {already} files and {resumed_sidecars} sidecars were "
+            f"already in place and were left untouched"
         )

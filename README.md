@@ -18,7 +18,7 @@ TestOut/
 ## Usage
 
 ```bash
-python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--workers N]
+python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--resume-verify] [--workers N]
 ```
 
 - `sources` — one or more directories to scan (recursively).
@@ -32,6 +32,10 @@ python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log
 - `--no-ffprobe` — run without ffprobe (video dates fall back to
   sidecar/filename, video integrity is not checked). Without this flag, a
   missing ffprobe aborts the run at startup instead of degrading silently.
+- `--resume-verify` — when resuming into a destination that already holds
+  files, compare file contents to decide what is already there instead of size
+  and modified time. Exact, but reads the whole destination tree. See
+  [Resuming an interrupted run](#resuming-an-interrupted-run).
 - `--workers` — thread count for the metadata, integrity, and hashing phases
   (default: CPU count, capped at 8).
 
@@ -184,6 +188,54 @@ The ETA is computed from **bytes** finished rather than files finished — these
 stages are I/O bound, and a 4 GB video is not "one file" worth of work next to
 a 2 MB jpg. Lines are throttled to one every 15 seconds, so a multi-hour run
 produces a readable trickle instead of 32,705 lines.
+
+## Resuming an interrupted run
+
+A 300 GB job takes hours, and the 2026-08-05 run showed what used to happen
+when one died 94% of the way through: because name collisions get a `_1`
+counter, a second attempt would have put a duplicate beside every one of the
+22,411 files it had already finished. The only way forward was to delete the
+whole tree and start over.
+
+So the organizer recognizes its own work now. Point a run at a destination an
+earlier one left behind and everything already in place is skipped:
+
+```text
+Destination is not empty: anything an earlier run already copied there will be
+recognized and skipped (comparing size and timestamp)
+...
+Organize complete. Copied: 1317, sidecars: 622, skipped duplicates: 8882, ...
+Resumed: 22411 files and 11900 sidecars were already in place and were left untouched
+```
+
+A resumed tree is byte-for-byte identical to one built in a single pass, and
+re-running a finished job copies nothing at all. The filesystem is the record
+of what was done, so there is no journal or state file to go stale — which is
+the point, because the run that needed resuming never got far enough to write
+its report.
+
+- **"Already there" means a matching size *and* modified time.** `shutil.copy2`
+  carries both across, so a match means the file sitting there is that copy.
+  `--resume-verify` compares contents instead.
+- **A part-written file is never trusted.** An interrupted copy leaves a file
+  of the wrong size, which fails the check, so the real copy lands beside it
+  under a counter and the log names what it stepped over. Nothing is
+  overwritten, so the truncated remnant is left for you to delete.
+- **A media file and its sidecar are resolved separately**, because a run can
+  die between the two. A resumed run will happily copy a sidecar next to a
+  media file it skips.
+- **A dry run against a populated tree reports what is left to do.** Finished
+  files come back as `already_present` in the CSV, so you can see how much of a
+  job remains before committing to it.
+- **Resume covers the copying, not the reading.** Scanning, metadata, integrity
+  and hashing all run again from scratch: on a library this size that is around
+  ten minutes before the first file is copied.
+
+One caveat: this resumes *the same job*. A destination written by an older
+version of this tool, or from a different set of sources, is not a partial
+version of the current job — files whose date has changed since then get copied
+again under their new names, and the stale ones stay where they are. Starting
+clean is the right move there.
 
 ## Sidecar files
 
