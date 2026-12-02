@@ -78,49 +78,74 @@ def parse_exif_date(date_str: str)-> datetime | None:
         return None
     
 
+# Date patterns found in filenames, most specific first. Phones and cameras are
+# remarkably consistent about this: IMG_20230415_143201, VID_20161126_100726,
+# 20200705_222324_037, PXL_20210612_183045123, 2023-04-15_14-32-01.
+#
+# Every pattern is anchored behind a non-alphanumeric boundary so that a digit
+# run inside a hash-style name can never be read as a date. Google Takeout is
+# full of names like 0b99b9a1147dfe8edb5c65027ec00ff1.mp4, and a stray "20221211"
+# in the middle of one of those would otherwise invent a date out of nothing.
+_BOUNDARY = r"(?<![0-9A-Za-z])"
+_MS = r"(?:[.,]?\d{1,3})?"   # trailing milliseconds, as Pixel writes them
+
+FILENAME_DATE_PATTERNS = [
+    # 2023-04-15_14-32-01 / 2023.04.15 14:32:01 / 2023_04_15-14_32_01
+    _BOUNDARY + r"(\d{4})[-_.](\d{2})[-_.](\d{2})[-_.T ](\d{2})[-_.:](\d{2})[-_.:](\d{2})"
+    + _MS + r"(?!\d)",
+    # 20230415_143201 / 20230415-143201 / 20230415T143201
+    _BOUNDARY + r"(\d{4})(\d{2})(\d{2})[-_T](\d{2})(\d{2})(\d{2})" + _MS + r"(?!\d)",
+    # 2023-04-15 / 2023_04_15
+    _BOUNDARY + r"(\d{4})[-_.](\d{2})[-_.](\d{2})(?!\d)",
+    # 20230415
+    _BOUNDARY + r"(\d{4})(\d{2})(\d{2})(?!\d)",
+]
+
+
 def parse_date_from_filename(path: Path) -> datetime | None:
+    """
+    Pull a capture date out of the file's own name.
+
+    A phone stamps the moment of capture into the filename, and that survives
+    copying, syncing and re-uploading intact — which is more than can be said
+    for mtime. So this outranks both the folder year and the modified time.
+
+    Returns None rather than a guess: a name with no date in it has to fall
+    through to the next source. A match that isn't a real date (month 13) or
+    isn't plausible (year 1234) is skipped too, and the search continues.
+    """
+    name = path.stem
+    for pattern in FILENAME_DATE_PATTERNS:
+        for match in re.finditer(pattern, name):
+            try:
+                candidate = datetime(*(int(g) for g in match.groups()))
+            except ValueError:
+                continue  # 2023-13-45 and friends
+            if is_plausible_date(candidate):
+                return candidate
+    return None
+
+
+def parse_date_from_folder(path: Path) -> datetime | None:
     """
     Look for a year (optionally with month) in parent folder names.
     Handles: 'Photos from 2016', '2021_01', '2016', 'camping 2024'.
     Checks nearest parent first. Returns Jan 1 of that year (or the 1st
     of the month if found) — coarse, but far better than the copy date.
 
-    Try to find a date from the path using common filename patterns
-        #Idea is to implament some sort of template question to set this up for user. 
+    This is the fallback behind parse_date_from_filename: the file's own name
+    gives a day and usually a time, where a folder can only ever narrow things
+    down to a year or a month.
 
     /All_Photos/2021_01/IMG....
     /Google_Photos/Photos from 2026/IMG.....
     /Boris's iPhone/camping 2024/01a08ac12f0ea1b2e6cd51f0762ce467a9931b71c1.jpg
-    /Videos/Fencing Videos/AlbertaCup2022/V_20220604_144001_OC0.mp4
-    /Videos/Fencing Videos/20181230_170449.mp4
-    /Videos/VID_20161126_100726.mp4
+
+    A year glued to letters, as in 'AlbertaCup2022', is deliberately not
+    matched here — too easy to hit a model or event number. That file's own
+    name carries V_20220604_144001, which parse_date_from_filename reads
+    first anyway.
     """
-    name = path.stem # .stem gives name without extension
-    
-    # patterns = [
-    #     # date and time: yyyy_mm_dd_HH_MM_SS or with -
-    #     r"(\d{4})[_\-](\d{2})[_\-](\d{2})[_\-](\d{2})[_\-](\d{2})[_\-](\d{2})",
-    #     # date only: yyyy_mm_dd
-    #     r"(\d{4})[_\-](\d{2})[_\-](\d{2})",
-    #     # date time compact:
-    #     r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})"
-    #     # date compact:
-    #     r"(\d{4})(\d{2})(\d{2})",
-    # ]
-
-    # for pattern in patterns:
-    #     match = re.search(pattern, name)
-    #     if match:
-    #         parts = [int(x) for x in match.groups()]
-            
-    #         try:
-    #             if len(parts) == 6:
-    #                 return datetime(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
-    #             else: 
-    #                 return datetime(parts[0], parts[1], parts[2])
-    #         except ValueError:
-    #             continue # If the date parts are invalid, try the next pattern
-
     for parent in path.parents:
         name = parent.name
 
@@ -128,16 +153,20 @@ def parse_date_from_filename(path: Path) -> datetime | None:
         match = re.fullmatch(r"(\d{4})[_\-](\d{2})", name)
         if match:
             year, month = int(match.group(1)), int(match.group(2))
-            if 1990 <= year <= datetime.now().year and 1 <= month <= 12:
-                return datetime(year, month, 1)
+            if 1 <= month <= 12:
+                candidate = datetime(year, month, 1)
+                if is_plausible_date(candidate):
+                    return candidate
 
         # any standalone 4-digit year in the folder name
         match = re.search(r"\b(19[9]\d|20[0-4]\d)\b", name)
         if match:
-            year = int(match.group(1))
-            return datetime(year, 1, 1)
+            candidate = datetime(int(match.group(1)), 1, 1)
+            if is_plausible_date(candidate):
+                return candidate
 
     return None
+
 
 # ── Image metadata ────────────────────────────────────────────────────────────
 
@@ -349,12 +378,17 @@ def enrich_metadata(record: FileRecord) -> FileRecord:
         read_sidecar_metadata(record)
 
     # then filename → folder → mtime fallbacks
-    # Fallback chain if primary method found nothing
     if record.date_taken is None:
         parsed = parse_date_from_filename(record.path)
         if parsed:
             record.date_taken = parsed
             record.data_source = "filename"
+
+    if record.date_taken is None:
+        parsed = parse_date_from_folder(record.path)
+        if parsed:
+            record.date_taken = parsed
+            record.data_source = "folder"
 
     if record.date_taken is None:
         mtime = datetime.fromtimestamp(record.path.stat().st_mtime)

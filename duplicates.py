@@ -17,12 +17,17 @@ from progress import Progress, format_bytes
 
 # How much we trust each date source, best first. Used to pick which copy of
 # a duplicate set to keep.
+# Keep this in step with the fallback chain in metadata.enrich_metadata: a
+# source missing from here ranks below every listed one, which would quietly
+# make the best-documented copy lose.
 DATE_SOURCE_RANK = {
     "exif": 0,
     "video_container": 1,
     "sidecar": 2,
-    "filename": 3,
-    "file_modified": 4,
+    "filename": 3,       # day and usually time, out of the file's own name
+    "folder": 4,         # year or month only, out of an enclosing folder name
+    "file_modified": 5,  # often just when a sync tool last touched the file
+    "none": 6,           # no plausible date at all
 }
 
 # Google Takeout / Windows style copy suffix: "IMG_1234(1).jpg"

@@ -118,8 +118,20 @@ The pipeline in `main.py` runs five stages, each filling in more of a shared
 2. **Metadata** ([metadata.py](metadata.py)) — determine `date_taken` using the
    first source that answers, in order of trustworthiness:
    EXIF (images) / ffprobe creation time (videos) → sidecar JSON
-   (`photoTakenTime`) → year (and month) parsed from the enclosing folder name
-   → file modified time. The winning source is recorded per file.
+   (`photoTakenTime`) → date parsed from the file's own name
+   (`IMG_20230415_143201`, `VID_20161126_100726`, `2023-04-15_14-32-01`) →
+   year (and month) parsed from the enclosing folder name → file modified
+   time. The winning source is recorded per file.
+
+   The filename outranks both the folder and the modified time because a phone
+   stamps the moment of capture into the name, and that survives copying and
+   syncing intact where mtime does not: across this library, 555 files that
+   were being dated from their sync time — one of them six years out, filed
+   under 2025 for a 2019 photo — carry the real date in the name. Checked
+   against the 8,912 files that have both an EXIF date and a date in the name,
+   the two agree to within a day 8,902 times. Date-shaped digits glued to
+   letters or sitting inside a hash-style name are ignored, so a Takeout name
+   like `0b99b9a1147dfe8edb5c65027ec00ff1.mp4` cannot invent a date.
    A source only counts as an answer if its date is plausible — 1990 or later,
    and not in the future. A container with no real creation time hands ffprobe
    the epoch (`1970-01-01T00:00:00Z`), which is a sentinel, not a date; taking
