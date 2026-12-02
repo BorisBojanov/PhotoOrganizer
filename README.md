@@ -118,8 +118,15 @@ The pipeline in `main.py` runs five stages, each filling in more of a shared
 2. **Metadata** ([metadata.py](metadata.py)) — determine `date_taken` using the
    first source that answers, in order of trustworthiness:
    EXIF (images) / ffprobe creation time (videos) → sidecar JSON
-   (`photoTakenTime`) → date parsed from the filename → file modified time.
-   The winning source is recorded per file. Camera make/model and GPS are
+   (`photoTakenTime`) → year (and month) parsed from the enclosing folder name
+   → file modified time. The winning source is recorded per file.
+   A source only counts as an answer if its date is plausible — 1990 or later,
+   and not in the future. A container with no real creation time hands ffprobe
+   the epoch (`1970-01-01T00:00:00Z`), which is a sentinel, not a date; taking
+   it at face value is what put 31 videos in a `1970/01 January` folder. An
+   implausible value is skipped so the next source gets its turn, and a file
+   whose every source is junk goes to `Unknown Date` under its original name
+   rather than into a folder that only looks like an answer. Camera make/model and GPS are
    captured when available. Sidecar files are located here too (see below).
 3. **Integrity** ([integrity.py](integrity.py)) — validate each image's file
    structure (Pillow `verify()`; add `--deep-verify` to also decode every

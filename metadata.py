@@ -34,7 +34,7 @@ import json
 import logging
 import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import exifread
@@ -46,6 +46,27 @@ from config import VIDEO_EXTENSIONS, IMAGE_EXTENSIONS
 from models import FileRecord
 
 register_heif_opener() # Register the HEIF opener for Pillow to handle HEIC files
+
+# -- Date plausibility ---------------------------------------------------------
+
+# A container with no real creation time often carries the epoch
+# (1970-01-01T00:00:00Z) rather than carrying nothing, and ffprobe reports that
+# as a perfectly well-formed date: it is what put 31 videos in "1970/01 January"
+# on the 2026-08-05 run. Treat sentinel and nonsense values as "no answer" so
+# the rest of the chain (sidecar -> filename -> mtime) still gets its turn.
+EARLIEST_PLAUSIBLE_DATE = datetime(1990, 1, 1)
+
+# Slack on the upper bound: a video's creation_time is UTC while datetime.now()
+# is local, so a clip shot minutes ago can read as slightly in the future.
+FUTURE_TOLERANCE = timedelta(days=2)
+
+
+def is_plausible_date(value: datetime | None) -> bool:
+    """True if value could be a real capture date rather than a sentinel."""
+    if value is None:
+        return False
+    return EARLIEST_PLAUSIBLE_DATE <= value <= datetime.now() + FUTURE_TOLERANCE
+
 
 def parse_exif_date(date_str: str)-> datetime | None:
     """Parse EXIF date format: 'YYYY:MM:DD HH:MM:SS' """
@@ -150,9 +171,14 @@ def read_image_metadata(record: FileRecord) -> None:
             )
             if date_str:
                 parsed = parse_exif_date(str(date_str))
-                if parsed:
+                if is_plausible_date(parsed):
                     record.date_taken = parsed
                     record.data_source = "exif"
+                elif parsed:
+                    logging.debug(
+                        f"Ignoring implausible EXIF date {parsed} "
+                        f"for {record.path.name}"
+                    )
 
             make = exif.get(ExifTags.Base.Make)
             model = exif.get(ExifTags.Base.Model)
@@ -218,10 +244,17 @@ def read_video_metadata(record: FileRecord) -> None:
 
         if creation_time:
             # ffprobe returns ISO 8601: "2023-04-15T14:32:01.000000Z"
-            record.date_taken = datetime.fromisoformat(
+            parsed = datetime.fromisoformat(
                 creation_time.replace("Z", "+00:00")
             ).replace(tzinfo=None)
-            record.data_source = "video_container"
+            if is_plausible_date(parsed):
+                record.date_taken = parsed
+                record.data_source = "video_container"
+            else:
+                logging.debug(
+                    f"Ignoring sentinel container date {parsed} "
+                    f"for {record.path.name}"
+                )
 
     except FileNotFoundError:
         record.errors.append("ffprobe not found — install ffmpeg to read video dates")
@@ -274,8 +307,15 @@ def read_sidecar_metadata(record: FileRecord) -> None:
 
         taken = data.get("photoTakenTime") or data.get("creationTime")
         if taken and "timestamp" in taken:
-            record.date_taken = datetime.fromtimestamp(int(taken["timestamp"]))
-            record.data_source = "sidecar"
+            parsed = datetime.fromtimestamp(int(taken["timestamp"]))
+            if is_plausible_date(parsed):
+                record.date_taken = parsed
+                record.data_source = "sidecar"
+            else:
+                logging.debug(
+                    f"Ignoring sentinel sidecar date {parsed} "
+                    f"for {record.path.name}"
+                )
 
         geo = data.get("geoData") or {}
         if geo.get("latitude") and geo.get("longitude"):
@@ -317,9 +357,17 @@ def enrich_metadata(record: FileRecord) -> FileRecord:
             record.data_source = "filename"
 
     if record.date_taken is None:
-        record.date_taken = datetime.fromtimestamp(record.path.stat().st_mtime)
-        record.data_source = "file_modified"
-        logging.debug(f"Using file modified date for: {record.path.name}")
+        mtime = datetime.fromtimestamp(record.path.stat().st_mtime)
+        if is_plausible_date(mtime):
+            record.date_taken = mtime
+            record.data_source = "file_modified"
+            logging.debug(f"Using file modified date for: {record.path.name}")
+        else:
+            # Even the last resort can be junk. An undated file goes to
+            # "Unknown Date" under its original name, which is honest; a
+            # "1970/01 January" folder only looks like a real answer.
+            record.data_source = "none"
+            logging.debug(f"No plausible date found for: {record.path.name}")
 
     return record
 
