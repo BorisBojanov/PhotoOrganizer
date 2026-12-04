@@ -65,8 +65,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-ffprobe",
         action="store_true",
-        help="Run without ffprobe: video dates fall back to sidecar/filename "
-             "and video integrity is not checked.",
+        help="Do not abort at startup when ffprobe is missing. This only "
+             "removes the guard: ffprobe is still used whenever it is "
+             "present. If it genuinely is absent, video dates fall back to "
+             "sidecar/filename/mtime and video integrity is not checked.",
     )
     parser.add_argument(
         "--resume-verify",

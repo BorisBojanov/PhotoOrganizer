@@ -29,9 +29,14 @@ python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log
 - `--deep-verify` — fully decode every image's pixels during the integrity
   check. Catches truncation past the header, but takes hours on large
   libraries; the default only validates file structure.
-- `--no-ffprobe` — run without ffprobe (video dates fall back to
-  sidecar/filename, video integrity is not checked). Without this flag, a
-  missing ffprobe aborts the run at startup instead of degrading silently.
+- `--no-ffprobe` — **does not disable ffprobe.** It only removes the startup
+  guard, so a missing ffprobe no longer aborts the run; ffprobe is still used
+  whenever it is present. The guard exists because losing it is expensive: in
+  this library 9,530 files (23% of all dates) get their date from the video
+  container, and without ffprobe about 8,600 of them fall all the way to
+  mtime, which on a synced or extracted tree is the copy date rather than the
+  capture date. Video integrity also goes unchecked. Prefer installing ffmpeg
+  over passing this.
 - `--resume-verify` — when resuming into a destination that already holds
   files, compare file contents to decide what is already there instead of size
   and modified time. Exact, but reads the whole destination tree. See
