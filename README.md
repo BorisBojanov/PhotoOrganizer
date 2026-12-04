@@ -18,7 +18,7 @@ TestOut/
 ## Usage
 
 ```bash
-python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--resume-verify] [--workers N]
+python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--resume-verify] [--workers N] [--fix-extensions]
 ```
 
 - `sources` — one or more directories to scan (recursively).
@@ -36,6 +36,10 @@ python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log
   files, compare file contents to decide what is already there instead of size
   and modified time. Exact, but reads the whole destination tree. See
   [Resuming an interrupted run](#resuming-an-interrupted-run).
+- `--fix-extensions` — copy files whose name contradicts their content under
+  the extension their bytes call for (a QuickTime video named `IMG_8013.JPG`
+  lands as `IMG_8013.MOV`). Source files are never renamed. See
+  [Content, not extension](#content-not-extension-filekindpy).
 - `--workers` — thread count for the metadata, integrity, and hashing phases
   (default: CPU count, capped at 8).
 
@@ -175,9 +179,16 @@ as damaged rather than silently reclassified.
 
 Any file whose name disagrees with its content is counted in the run log
 and marked in the report's `extension_mismatch` column, with the real
-format in `detected_format`. Such a file is still **copied under its
-original (wrong) name** — renaming your source data is not this tool's
-call, so filter that column if you want to fix the extensions yourself.
+format in `detected_format`.
+
+By default such a file is copied under its original (wrong) name, so
+`IMG_8013.JPG` lands in the library as a `.JPG` that no image viewer will
+open. Pass **`--fix-extensions`** to copy it as `IMG_8013.MOV` instead.
+Your source files are never renamed — only the copy in the destination.
+Upper-case names stay upper-case, any sidecar follows the corrected name,
+and a file is left alone when the extension its content calls for is one
+this tool does not itself scan (`.bmp`, `.avif`), since renaming it that
+way would hide it from every later run.
 
 One wrinkle this exposed: those transferred videos carry a container
 `creation_time` of the *transfer* date, months after the footage was shot,

@@ -77,6 +77,14 @@ def parse_args() -> argparse.Namespace:
              "destination tree.",
     )
     parser.add_argument(
+        "--fix-extensions",
+        action="store_true",
+        help="Copy files whose name contradicts their content under the "
+             "correct extension (a QuickTime video named IMG_1234.JPG lands "
+             "as IMG_1234.MOV). Source files are never renamed. Only applied "
+             "when the right extension is one this tool also scans.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=min(8, os.cpu_count() or 4),
@@ -173,7 +181,8 @@ def main():
     from organizer import organize
 
     organize(records, args.destination, args.dry_run,
-             verify_resume=args.resume_verify)
+             verify_resume=args.resume_verify,
+             fix_extensions=args.fix_extensions)
 
     from reporter import write_report, write_duplicates_report
 

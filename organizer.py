@@ -15,22 +15,33 @@ import unicodedata
 from pathlib import Path
 from config import MONTH_NAMES, UNKNOWN_DATE_FOLDER
 from duplicates import hash_file
+from filekind import corrected_name
 from models import FileRecord
 from progress import Progress
 from datetime import datetime
 
-def build_destination(record: FileRecord, destination_root: Path) -> Path:
+def build_destination(record: FileRecord, destination_root: Path,
+                     fix_extensions: bool = False) -> Path:
     """
     Build the destination path based on the record's date and the destination root.
+
+    With fix_extensions, a file whose name contradicts its content is copied
+    under the extension its bytes call for -- a QuickTime video named
+    IMG_8013.JPG lands as IMG_8013.MOV, so it opens in a player instead of
+    failing in an image viewer. The source file is never touched.
     """
+    base_name = record.path.name
+    if fix_extensions:
+        base_name = corrected_name(record) or base_name
+
     if record.date_taken is None:
         folder = destination_root / UNKNOWN_DATE_FOLDER
-        new_name = record.path.name
+        new_name = base_name
     else:
         dateTaken = record.date_taken
         folder = destination_root / str(dateTaken.year) / MONTH_NAMES[dateTaken.month]
         prefex = dateTaken.strftime("%Y-%m-%d_%H-%M-%S")
-        new_name = f"{prefex}_{record.path.name}"
+        new_name = f"{prefex}_{base_name}"
     return folder / new_name
 
 def collision_key(name: str) -> str:
@@ -199,7 +210,8 @@ def copy_sidecar(sidecar_path: Path, media_source: Path, media_target: Path,
 
 
 def organize(records: list[FileRecord], destination_root: Path,
-             dry_run: bool = False, verify_resume: bool = False):
+             dry_run: bool = False, verify_resume: bool = False,
+             fix_extensions: bool = False):
     """
     Organize files based on their date taken.
 
@@ -212,6 +224,7 @@ def organize(records: list[FileRecord], destination_root: Path,
     would_copy = 0
     sidecars = 0
     sidecars_present = 0
+    renamed = 0
 
     to_copy = sorted(filter(is_copyable, records), key=date_sort_key)
 
@@ -239,7 +252,14 @@ def organize(records: list[FileRecord], destination_root: Path,
 
     for record in to_copy:
         try:
-            target_path = build_destination(record, destination_root)
+            target_path = build_destination(record, destination_root,
+                                            fix_extensions)
+            if target_path.suffix.lower() != record.path.suffix.lower():
+                renamed += 1
+                logging.info(
+                    f"Correcting extension: {record.path.name} holds "
+                    f"{record.detected_format}, copying as {target_path.name}"
+                )
             final_target, already_present = registry.resolve(target_path,
                                                              record.path)
             record.destination = final_target      # where it is, or will be
@@ -333,6 +353,13 @@ def organize(records: list[FileRecord], destination_root: Path,
             f"sidecars: {sidecars}, "
             f"skipped duplicates: {skipped_dup}, skipped problematic: {skipped_bad}, "
             f"duplicate sidecars preserved: {dup_sidecars}"
+        )
+
+    if renamed:
+        verb = "would be copied" if dry_run else "were copied"
+        logging.info(
+            f"Extensions corrected: {renamed} files {verb} under the "
+            f"extension their content calls for (sources untouched)"
         )
 
     # Only worth a line when there was something to resume.

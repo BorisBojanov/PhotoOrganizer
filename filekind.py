@@ -14,7 +14,7 @@ container creation time instead of falling back to the file's mtime.
 
 from pathlib import Path
 
-from config import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from config import ALL_SUPPORTED_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 
 HEADER_BYTES = 32
 
@@ -110,3 +110,57 @@ def detect(record) -> str:
     if record.detected_kind in ("image", "video"):
         return record.detected_kind
     return kind_from_extension(record.path)
+
+
+# ── Correcting a name that contradicts its content ───────────────────────────
+
+# The extension each detected format should wear. Keys match the labels
+# sniff_bytes() produces; ISO-BMFF and HEIF are matched by brand prefix.
+_CANONICAL = {
+    "JPEG": ".jpg",
+    "PNG": ".png",
+    "GIF": ".gif",
+    "TIFF": ".tif",
+    "BMP": ".bmp",
+    "WebP": ".webp",
+    "AVI": ".avi",
+    "Matroska/WebM": ".mkv",
+    "QuickTime": ".mov",
+}
+_BRAND_EXT = {"qt": ".mov", "avif": ".avif", "avis": ".avif"}
+
+
+def canonical_extension(detected_format: str) -> str | None:
+    """The extension a file of this format should have, or None if unknown."""
+    if detected_format in _CANONICAL:
+        return _CANONICAL[detected_format]
+    if detected_format.startswith("HEIF/"):
+        brand = detected_format.split("/", 1)[1]
+        return _BRAND_EXT.get(brand, ".heic")
+    if detected_format.startswith("ISO-BMFF/"):
+        brand = detected_format.split("/", 1)[1]
+        return _BRAND_EXT.get(brand, ".mp4")
+    return None
+
+
+def corrected_name(record) -> str | None:
+    """
+    The filename a mismatched record should be copied under, or None to
+    leave the name alone.
+
+    Returns None when the right extension is one the scanner does not
+    accept: renaming a file to .bmp or .avif would make it invisible to
+    every later run, which is a worse outcome than a wrong extension.
+    """
+    if not record.extension_mismatch:
+        return None
+    ext = canonical_extension(record.detected_format)
+    if ext is None or ext not in ALL_SUPPORTED_EXTENSIONS:
+        return None
+
+    current = record.path.suffix
+    if current.lower() == ext:
+        return None
+    if current.isupper():          # IMG_8013.JPG -> IMG_8013.MOV
+        ext = ext.upper()
+    return record.path.stem + ext
