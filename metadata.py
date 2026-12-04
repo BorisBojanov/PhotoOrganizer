@@ -34,7 +34,7 @@ import json
 import logging
 import re
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import exifread
@@ -42,7 +42,7 @@ from PIL import Image
 from PIL import Image, ExifTags
 from pillow_heif import register_heif_opener
 
-from config import VIDEO_EXTENSIONS, IMAGE_EXTENSIONS
+from filekind import detect
 from models import FileRecord
 
 register_heif_opener() # Register the HEIF opener for Pillow to handle HEIC files
@@ -258,6 +258,27 @@ def pillow_gps_to_decimal(values, ref: str) -> float:
 
 # ── Video metadata ────────────────────────────────────────────────────────────
 
+# How far a container's creation_time may exceed the file's mtime before we
+# stop believing it. This is not clock skew — both sides are compared as real
+# UTC instants. It absorbs the fact that mtime is itself unreliable: sync
+# clients and archive extraction rewrite it freely, so a few days either way
+# proves nothing and the camera-written container date stays the better
+# source. What it does catch is a bulk transfer restamping the container
+# months after the fact: in this library 206 clips carry the single container
+# date 2025-09-04 while their mtimes spread across 17 real capture months.
+MTIME_GRACE = timedelta(days=30)
+
+
+def _postdates_file(container_utc: datetime, record: FileRecord) -> bool:
+    """True when the container's creation_time is later than the file's mtime."""
+    try:
+        mtime_utc = datetime.fromtimestamp(
+            record.path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return False        # can't tell; trust the container
+    return container_utc > mtime_utc + MTIME_GRACE
+
+
 def read_video_metadata(record: FileRecord) -> None:
     """Use ffprobe to read creation_time from video container."""
     try:
@@ -273,17 +294,26 @@ def read_video_metadata(record: FileRecord) -> None:
 
         if creation_time:
             # ffprobe returns ISO 8601: "2023-04-15T14:32:01.000000Z"
-            parsed = datetime.fromisoformat(
-                creation_time.replace("Z", "+00:00")
-            ).replace(tzinfo=None)
-            if is_plausible_date(parsed):
-                record.date_taken = parsed
-                record.data_source = "video_container"
-            else:
+            aware = datetime.fromisoformat(creation_time.replace("Z", "+00:00"))
+            parsed = aware.replace(tzinfo=None)
+            if not is_plausible_date(parsed):
                 logging.debug(
                     f"Ignoring sentinel container date {parsed} "
                     f"for {record.path.name}"
                 )
+            elif _postdates_file(aware, record):
+                # A capture cannot happen after the file was last written.
+                # Bulk phone transfers rewrite the container and stamp it
+                # with the transfer time, which would file the clip months
+                # after it was shot; the mtime still holds the real date,
+                # so leave this to the fallback chain.
+                record.errors.append(
+                    f"Container date {parsed:%Y-%m-%d} postdates the file's "
+                    f"own mtime — treated as a transfer date, not a capture date"
+                )
+            else:
+                record.date_taken = parsed
+                record.data_source = "video_container"
 
     except FileNotFoundError:
         record.errors.append("ffprobe not found — install ffmpeg to read video dates")
@@ -363,9 +393,10 @@ def enrich_metadata(record: FileRecord) -> FileRecord:
     if not record.exists or record.size_bytes == 0:
         return record
 
-    suffix = record.path.suffix.lower()
-
-    if suffix in VIDEO_EXTENSIONS:
+    # Route on the file's actual content. A QuickTime video named .JPG
+    # read as an image yields nothing and falls through to the mtime
+    # fallback; read as video it gives up its real creation time.
+    if detect(record) == "video":
         read_video_metadata(record)
     else:
         read_image_metadata(record)

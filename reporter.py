@@ -24,6 +24,7 @@ def write_report(records: list[FileRecord], dest_root: Path, dry_run: bool) -> P
         "source_path", "status", "date_taken", "date_source",
         "camera_make", "camera_model", "gps_lat", "gps_lon",
         "size_bytes", "file_hash", "duplicate_of",
+        "detected_format", "extension_mismatch",
         "corrupted_reason", "destination", "errors",
     ]
 
@@ -43,6 +44,10 @@ def write_report(records: list[FileRecord], dest_root: Path, dry_run: bool) -> P
                 "size_bytes": r.size_bytes,
                 "file_hash": r.file_hash,
                 "duplicate_of": str(r.duplicate_of) if r.duplicate_of else "",
+                "detected_format": r.detected_format,
+                # filter this column to find files whose name lies about
+                # their content — they copy under the wrong extension
+                "extension_mismatch": r.extension_mismatch,
                 "corrupted_reason": r.corrupted_reason,
                 "destination": str(r.destination) if r.destination else "",
                 "errors": "; ".join(r.errors),

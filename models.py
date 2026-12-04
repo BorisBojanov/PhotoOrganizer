@@ -21,6 +21,11 @@ class FileRecord:
     has_sidecar: bool = False           # 20200705_222324_033.jpg.supplemental-met.json
     sidecar_path: Optional[Path] = None # If there is a sidecar file, this is its path. We can use it to read metadata if needed.
 
+    # What the file's leading bytes say it is, regardless of its name
+    detected_kind: str = ""      # "image" | "video" | "unknown" | "unreadable"
+    detected_format: str = ""    # e.g. "JPEG", "ISO-BMFF/qt", "HEIF/heic"
+    extension_mismatch: bool = False
+
     # Integrity
     is_corrupted: bool = False
     corrupted_reason: str = ""

@@ -150,6 +150,48 @@ The pipeline in `main.py` runs five stages, each filling in more of a shared
    are excluded from copying and flagged in the report. An ffprobe timeout or
    warning is recorded in the file's `errors` column, not treated as
    corruption.
+### Content, not extension ([filekind.py](filekind.py))
+
+Stages 2 and 3 decide whether a file is a photo or a video by reading its
+leading bytes, never by trusting its extension. **153 files in this library
+are named as one type but hold another**, in both directions:
+
+| Named | Actually is | Count | Was happening |
+|---|---|---|---|
+| `.jpg` | QuickTime video | 65 | reported corrupt, dropped from the copy |
+| `.png` | QuickTime video | 11 | reported corrupt, dropped from the copy |
+| `.mov` | JPEG still | 68 | sent to ffprobe, so no EXIF, date fell to mtime |
+| `.mov` | PNG still | 9 | sent to ffprobe, so no EXIF, date fell to mtime |
+
+The 76 videos came from a bulk iPhone transfer. Pillow rightly refused to
+open them as images, so they were being called corrupt and discarded —
+yet ffprobe decodes 72 of them perfectly. Routing on content rescues those
+files, and gets the 77 misnamed stills their real EXIF date.
+
+Recognized: JPEG, PNG, GIF, TIFF, BMP, WebP, HEIF/HEIC/AVIF, QuickTime,
+MP4/ISO-BMFF, AVI, Matroska. When the bytes are *not* recognizable the
+extension is used after all, so a genuinely damaged file is still reported
+as damaged rather than silently reclassified.
+
+Any file whose name disagrees with its content is counted in the run log
+and marked in the report's `extension_mismatch` column, with the real
+format in `detected_format`. Such a file is still **copied under its
+original (wrong) name** — renaming your source data is not this tool's
+call, so filter that column if you want to fix the extensions yourself.
+
+One wrinkle this exposed: those transferred videos carry a container
+`creation_time` of the *transfer* date, months after the footage was shot,
+while the file's mtime still holds the true capture time. A container date
+that postdates the file's own mtime by more than `MTIME_GRACE` (30 days) is
+therefore rejected as a transfer artifact, and the fallback chain continues.
+The threshold is deliberately loose because mtime is itself unreliable —
+sync clients and archive extraction rewrite it, so a few days' disagreement
+proves nothing and the camera-written container date stays the better
+source. Measured across this library's 9,530 container-dated videos, 30 days
+rejects 217 files, 215 of them inside the one transfer tree; 206 of those
+carry the single container date `2025-09-04` while their mtimes spread over
+17 real capture months.
+
 4. **Duplicates** ([duplicates.py](duplicates.py)) — group by file size, then
    SHA-256 the candidates. Every file in a group is byte-identical, so the
    copy that is kept is the *best documented* one: the most trustworthy date
@@ -169,7 +211,8 @@ Afterwards [reporter.py](reporter.py) writes two CSVs into the destination:
 
 - `report_<timestamp>.csv` — one row per file: status (`copied` /
   `duplicate` / `corrupted` / …), the date and which source provided it,
-  camera, GPS, hash, destination, and any errors.
+  camera, GPS, hash, destination, the real `detected_format` and an
+  `extension_mismatch` flag, and any errors.
 - `duplicates_<timestamp>.csv` — one row per file in each duplicate set,
   grouped and sorted with the biggest space savings first. `role` marks the
   `kept` copy vs the `duplicate`s, and `reclaimed_bytes` is filled in on the

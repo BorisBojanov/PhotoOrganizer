@@ -7,15 +7,22 @@ The only true test is decoding the actual pixel data
 
 # integrity.py
 
+import collections
 import logging
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
+from pillow_heif import register_heif_opener
 
-from config import VIDEO_EXTENSIONS
+from filekind import detect
 from models import FileRecord
 from progress import Progress
+
+# Content routing can send a HEIF-content file that is named .jpg to the
+# image check, so the HEIF opener has to be registered here too rather
+# than relying on metadata.py having been imported first.
+register_heif_opener()
 
 FFPROBE_TIMEOUT_S = 30
 
@@ -72,7 +79,10 @@ def check_integrity(records: list[FileRecord], deep_verify: bool = False,
 
     def _check(record: FileRecord) -> None:
         try:
-            if record.path.suffix.lower() in VIDEO_EXTENSIONS:
+            # Route on what the bytes say, not on the extension: a
+            # QuickTime video named .JPG is healthy video, not a broken
+            # image, and sending it to Pillow is what used to lose it.
+            if detect(record) == "video":
                 check_video(record)
             else:
                 check_image(record, deep=deep_verify)
@@ -91,4 +101,15 @@ def check_integrity(records: list[FileRecord], deep_verify: bool = False,
 
     corrupted = sum(1 for r in records if r.is_corrupted)
     logging.info(f"Integrity check complete. {corrupted} corrupted files.")
+
+    mismatched = [r for r in records if r.extension_mismatch]
+    if mismatched:
+        kinds = collections.Counter(
+            f"{r.path.suffix.lower()} holding {r.detected_format}"
+            for r in mismatched)
+        logging.warning(
+            f"{len(mismatched)} files are named as one type but hold another "
+            f"— routed by content, not by name:")
+        for label, count in kinds.most_common(10):
+            logging.warning(f"  {count:>5}x  {label}")
     return corrupted
