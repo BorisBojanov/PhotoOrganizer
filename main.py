@@ -12,8 +12,9 @@ import logging
 import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from config import DEFAULT_CACHE_FILE
 
 
 def setup_logging(log_file: Path) -> None: # type hint Path, and -> None is A return type hint
@@ -65,8 +66,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-ffprobe",
         action="store_true",
-        help="Run without ffprobe: video dates fall back to sidecar/filename "
-             "and video integrity is not checked.",
+        help="Do not abort at startup when ffprobe is missing. This only "
+             "removes the guard: ffprobe is still used whenever it is "
+             "present. If it genuinely is absent, video dates fall back to "
+             "sidecar/filename/mtime and video integrity is not checked.",
     )
     parser.add_argument(
         "--resume-verify",
@@ -87,9 +90,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=min(8, os.cpu_count() or 4),
-        help="Thread count for metadata, integrity, and hashing phases "
-             "(default: %(default)s).",
+        default=None,
+        help="Thread count for the examine and hashing phases. Default: "
+             f"{min(8, os.cpu_count() or 4)} normally, 1 under --gentle.",
+    )
+    parser.add_argument(
+        "--gentle",
+        action="store_true",
+        help="Treat the disk as fragile: one reader instead of eight, 4 MB "
+             "reads instead of 64 KB, and a short pause every 64 files. For "
+             "DRAM-less SSDs (and the Pi 5's NVMe with Host Memory Buffer "
+             "disabled), where sustained parallel random reads stall the "
+             "controller and hang the machine. Slower, and much less likely "
+             "to wedge. Reads are ordered by physical layout either way.",
+    )
+    parser.add_argument(
+        "--cache-file",
+        type=Path,
+        default=DEFAULT_CACHE_FILE,
+        help="Where to remember per-file results (dates, detected type, "
+             "integrity, hashes) so an interrupted run does not read the "
+             "library again (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Do not read or write the cache; read every file from disk.",
     )
     return parser.parse_args()
 
@@ -108,6 +134,9 @@ def validate_args(args: argparse.Namespace) -> bool:
 def main():
     args = parse_args()
     setup_logging(args.log_file)
+
+    from cache import open_cache
+    from iopolicy import configure as configure_io
 
     logging.info("=== Starting photo organizer ===")
     if args.dry_run:
@@ -131,49 +160,51 @@ def main():
         )
         sys.exit(1)
 
-    # Next steps will be called here
+    # How hard this run is allowed to lean on the disk. Set before any
+    # phase runs: every phase reads its worker count, chunk size and
+    # pacing from here.
+    policy = configure_io(args.gentle, args.workers)
+    logging.info(
+        f"I/O policy: {'gentle' if args.gentle else 'default'} — {policy.describe()}"
+    )
+
     from scanner import scan_sources
 
     records = scan_sources(args.sources)
-    # logging.info(f"Scanner complete. {len(records)} files found.")
 
-    #Metadata loop
-    from metadata import enrich_metadata
-    from progress import Progress
+    # The cache turns a wedged, restarted run from "read all 152 GB
+    # again" into "read what the last attempt did not reach".
+    cache = open_cache(None if args.no_cache else args.cache_file)
+    if cache.enabled:
+        reused_examine, reused_hash = cache.hydrate(records, deep_verify=args.deep_verify)
+        if reused_examine or reused_hash:
+            logging.info(
+                f"Cache {args.cache_file}: reusing {reused_examine} examined "
+                f"files and {reused_hash} hashes from earlier runs"
+            )
+        else:
+            logging.info(f"Cache {args.cache_file}: nothing reusable yet")
 
-    todo = [r for r in records if r.exists and r.size_bytes > 0]
-    logging.info(f"Reading metadata ({args.workers} workers, {len(todo)} files)...")
-    meta_progress = Progress("Metadata", len(todo),
-                             total_bytes=sum(r.size_bytes for r in todo))
+    try:
+        # Metadata and integrity in a single pass: one traversal, one
+        # ffprobe per video, reads in physical order.
+        from examine import examine
 
-    def read_metadata(record):
-        try:
-            enrich_metadata(record)
-        finally:
-            meta_progress.advance(record.size_bytes)
+        examine(records, deep_verify=args.deep_verify, cache=cache)
 
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(pool.map(read_metadata, todo))
-    meta_progress.finish()
-    # Quick sanity check log:
+        # Duplicate detection
+        from duplicates import find_duplicates, log_duplicate_summary
+
+        duplicate_groups = find_duplicates(records, cache=cache)
+        dup_stats = log_duplicate_summary(duplicate_groups)
+    finally:
+        # Whatever happened, keep what was learned.
+        cache.close()
+
     sources = {}
-
-    # Integrity check loop
-    # logging.info("Checking file integrity...")
-    from integrity import check_integrity
-
-    check_integrity(records, deep_verify=args.deep_verify, workers=args.workers)
-
-    # Douplicate detection loop
-    # after the metadata loop and integrity check
     for r in records:
         sources[r.data_source] = sources.get(r.data_source, 0) + 1
-    # logging.info(f"Data sources: {sources}")
-    # logging.info("Checking for duplicates...")
-    from duplicates import find_duplicates, log_duplicate_summary
-
-    duplicate_groups = find_duplicates(records, workers=args.workers)
-    dup_stats = log_duplicate_summary(duplicate_groups)
+    logging.debug(f"Data sources: {sources}")
 
     # organize files based on their date taken
     # organize() has its own Progress: it decides which records are copyable
@@ -197,6 +228,15 @@ def main():
         f"{dup_stats['redundant_files']} duplicates skipped "
         f"({format_bytes(dup_stats['wasted_bytes'])} saved) ==="
     )
+    # A run that reused a lot of cache is fast because it read little,
+    # not because the disk got quicker. Say so, or the next run's timing
+    # looks like a mystery.
+    reused = sum(1 for r in records if r.examined_from_cache)
+    reused_hashes = sum(1 for r in records if r.hash_from_cache)
+    if reused or reused_hashes:
+        logging.info(
+            f"Reused from cache: {reused} examinations, {reused_hashes} hashes"
+        )
 
 
 

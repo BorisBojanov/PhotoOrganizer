@@ -18,7 +18,7 @@ TestOut/
 ## Usage
 
 ```bash
-python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--resume-verify] [--workers N] [--fix-extensions]
+python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log-file PATH] [--deep-verify] [--no-ffprobe] [--resume-verify] [--fix-extensions] [--gentle] [--workers N] [--cache-file PATH] [--no-cache]
 ```
 
 - `sources` — one or more directories to scan (recursively).
@@ -29,9 +29,14 @@ python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log
 - `--deep-verify` — fully decode every image's pixels during the integrity
   check. Catches truncation past the header, but takes hours on large
   libraries; the default only validates file structure.
-- `--no-ffprobe` — run without ffprobe (video dates fall back to
-  sidecar/filename, video integrity is not checked). Without this flag, a
-  missing ffprobe aborts the run at startup instead of degrading silently.
+- `--no-ffprobe` — **does not disable ffprobe.** It only removes the startup
+  guard, so a missing ffprobe no longer aborts the run; ffprobe is still used
+  whenever it is present. The guard exists because losing it is expensive: in
+  this library 9,530 files (23% of all dates) get their date from the video
+  container, and without ffprobe about 8,600 of them fall all the way to
+  mtime, which on a synced or extracted tree is the copy date rather than the
+  capture date. Video integrity also goes unchecked. Prefer installing ffmpeg
+  over passing this.
 - `--resume-verify` — when resuming into a destination that already holds
   files, compare file contents to decide what is already there instead of size
   and modified time. Exact, but reads the whole destination tree. See
@@ -40,8 +45,18 @@ python main.py SOURCE_DIR [SOURCE_DIR ...] -d DESTINATION_DIR [--dry-run] [--log
   the extension their bytes call for (a QuickTime video named `IMG_8013.JPG`
   lands as `IMG_8013.MOV`). Source files are never renamed. See
   [Content, not extension](#content-not-extension-filekindpy).
-- `--workers` — thread count for the metadata, integrity, and hashing phases
-  (default: CPU count, capped at 8).
+- `--gentle` — treat the disk as fragile: one reader instead of eight, 4 MB
+  reads instead of 64 KB, and a 50 ms pause every 64 files. For DRAM-less
+  SSDs, where sustained parallel random reads stall the controller and can
+  hang the machine. See [Running on a fragile disk](#running-on-a-fragile-disk).
+- `--workers` — thread count for the examine and hashing phases (default: CPU
+  count capped at 8, or 1 under `--gentle`). Passing it explicitly overrides
+  the `--gentle` default, which is occasionally what you want: the disk is
+  happier with one reader, but ffprobe is happier with four.
+- `--cache-file` — where per-file results are remembered between runs
+  (default `photo_organizer_cache.sqlite3`). See
+  [Reading each file once, ever](#reading-each-file-once-ever).
+- `--no-cache` — ignore and do not write the cache; read every file again.
 
 Example:
 
@@ -117,13 +132,21 @@ Windows notes:
 
 ## How it works
 
-The pipeline in `main.py` runs five stages, each filling in more of a shared
+The pipeline in `main.py` runs four stages, each filling in more of a shared
 `FileRecord` per file ([models.py](models.py)):
 
 1. **Scan** ([scanner.py](scanner.py)) — walk the source trees, keep supported
    extensions (jpg/jpeg/heic/png/tiff/webp, mp4/mov/m4v/avi/mkv), check
    existence, readability, and size.
-2. **Metadata** ([metadata.py](metadata.py)) — determine `date_taken` using the
+2. **Examine** ([examine.py](examine.py)) — one pass that reads each file's
+   date *and* checks its integrity, because both want the same bytes. Metadata
+   and integrity used to be separate phases, each opening all 60,000 files in
+   directory order; fused, a video is probed by ffprobe once instead of twice,
+   an image's two Pillow opens land microseconds apart so the second is served
+   from RAM, and files are read in physical (inode) order rather than tree
+   order. See [Running on a fragile disk](#running-on-a-fragile-disk).
+
+   **Metadata** ([metadata.py](metadata.py)) determines `date_taken` using the
    first source that answers, in order of trustworthiness:
    EXIF (images) / ffprobe creation time (videos) → sidecar JSON
    (`photoTakenTime`) → date parsed from the file's own name
@@ -148,12 +171,13 @@ The pipeline in `main.py` runs five stages, each filling in more of a shared
    whose every source is junk goes to `Unknown Date` under its original name
    rather than into a folder that only looks like an answer. Camera make/model and GPS are
    captured when available. Sidecar files are located here too (see below).
-3. **Integrity** ([integrity.py](integrity.py)) — validate each image's file
+   **Integrity** ([integrity.py](integrity.py)) validates each image's file
    structure (Pillow `verify()`; add `--deep-verify` to also decode every
-   pixel) and parse each video's stream structure (ffprobe). Corrupted files
+   pixel) and parses each video's stream structure (ffprobe). Corrupted files
    are excluded from copying and flagged in the report. An ffprobe timeout or
-   warning is recorded in the file's `errors` column, not treated as
-   corruption.
+   a missing ffprobe is recorded in the file's `errors` column, never treated
+   as corruption — neither says anything about the file. ffprobe warnings on a
+   clean exit are likewise recorded, not acted on.
 ### Content, not extension ([filekind.py](filekind.py))
 
 Stages 2 and 3 decide whether a file is a photo or a video by reading its
@@ -203,13 +227,13 @@ rejects 217 files, 215 of them inside the one transfer tree; 206 of those
 carry the single container date `2025-09-04` while their mtimes spread over
 17 real capture months.
 
-4. **Duplicates** ([duplicates.py](duplicates.py)) — group by file size, then
+3. **Duplicates** ([duplicates.py](duplicates.py)) — group by file size, then
    SHA-256 the candidates. Every file in a group is byte-identical, so the
    copy that is kept is the *best documented* one: the most trustworthy date
    source wins, then having a sidecar, then GPS, then a name without a
    `(1)` copy-suffix, then the shallowest path. The rest are marked as
    duplicates and not copied.
-5. **Organize** ([organizer.py](organizer.py)) — copy the survivors into
+4. **Organize** ([organizer.py](organizer.py)) — copy the survivors into
    `YEAR/MM Month/` with a `YYYY-MM-DD_HH-MM-SS_` prefix on the original name
    (undated files go to `Unknown Date/` unrenamed). Name collisions get a
    `_1`, `_2`, … counter — nothing is ever overwritten. Collisions are
@@ -231,11 +255,11 @@ Afterwards [reporter.py](reporter.py) writes two CSVs into the destination:
 
 ### Progress and ETA
 
-The metadata, integrity, and hashing stages run in a thread pool and report
-progress through [progress.py](progress.py):
+The examine and hashing stages run in a thread pool and report progress
+through [progress.py](progress.py):
 
 ```
-Integrity: 8420/32705 (25.7%) | 71.2 GB of 310.4 GB | 44.1 files/s | elapsed 3m 12s | ETA 9m 18s
+Examine: 8420/32705 (25.7%) | 71.2 GB of 310.4 GB | 44.1 files/s | elapsed 3m 12s | ETA 9m 18s
 ```
 
 The ETA is computed from **bytes** finished rather than files finished — these
@@ -281,15 +305,109 @@ its report.
 - **A dry run against a populated tree reports what is left to do.** Finished
   files come back as `already_present` in the CSV, so you can see how much of a
   job remains before committing to it.
-- **Resume covers the copying, not the reading.** Scanning, metadata, integrity
-  and hashing all run again from scratch: on a library this size that is around
-  ten minutes before the first file is copied.
+- **The reading is resumed too, via the cache.** Scanning always runs again —
+  it is stat() only — but examination and hashing are reused per file from
+  `photo_organizer_cache.sqlite3`, so a restarted run does not re-read the
+  bytes a previous attempt already read. See
+  [Reading each file once, ever](#reading-each-file-once-ever).
 
 One caveat: this resumes *the same job*. A destination written by an older
 version of this tool, or from a different set of sources, is not a partial
 version of the current job — files whose date has changed since then get copied
 again under their new names, and the stale ones stay where they are. Starting
 clean is the right move there.
+
+## Reading each file once, ever
+
+The last full dry run hashed 37,547 files — 152.5 GB — end to end, and the
+drive holding them hard-wedged four times that day. Each restart re-read all
+152.5 GB to learn exactly what the dead attempt had already learned.
+
+So everything that depends only on a file's bytes is now remembered in a
+SQLite file ([cache.py](cache.py)): what the header says the file is, the date
+read out of it, whether it decodes, and its SHA-256.
+
+```text
+Cache photo_organizer_cache.sqlite3: reusing 35702 examined files and 37104 hashes from earlier runs
+Examining 67 files — metadata + integrity, fast (structure only), 1 workers, inode order (35702 answered from cache)
+37547 files share a size with another — hashing 443 of them (37104 already hashed in an earlier run)
+```
+
+- **A row is trusted only while size and modified time still match** what the
+  scan just saw. Edit a file and its row is ignored, which is the usual
+  contract for a content cache — and the same test the resume logic already
+  uses on the destination.
+- **The key is (device, inode), not the path**, so a file that was renamed or
+  moved within a filesystem is still recognized and not read again.
+  Filesystems that report inode 0 fall back to the path.
+- **Rows are written as files finish**, with a commit every 200, not at the end
+  of a phase. A run killed by a wedged drive has to keep what it paid for;
+  that is the entire point. The previous arrangement would have lost a
+  complete integrity phase because the process died during hashing.
+- **Nothing about the destination is cached.** Where a file should land, and
+  whether it is a duplicate, depend on the *other* files in the run, so they
+  are decided fresh every time. Only per-file facts are reused.
+- **`--deep-verify` will not accept a shallow row.** A row records which check
+  it passed, so turning deep verification on re-examines everything rather
+  than silently reusing the cheap answer.
+- **The cache is an optimization, never a dependency.** If it cannot be opened
+  the run says so and continues reading from disk, and `--no-cache` forces
+  that. Deleting the file costs a re-read and nothing else.
+
+## Running on a fragile disk
+
+The Raspberry Pi 5 that holds this library runs a Kingston NV2 — a DRAM-less
+NVMe that borrows 64 MiB of host RAM to hold its flash-translation-layer
+tables. The Pi's firmware injects `nvme.max_host_mem_size_mb=0`, so it gets
+none, and the kernel does not negotiate down: Host Memory Buffer is simply
+off. With no cache for its mapping tables, the controller fetches them from
+NAND on nearly every access. Sustained random reads across a 200+ GB address
+range make latency collapse, NVMe commands time out, and the machine wedges —
+in the worst case taking down whatever the kernel had paged out to swap.
+
+Scanning a photo library is precisely that workload. `--gentle` is this
+tool's share of the fix:
+
+```bash
+ionice -c3 -n7 nice -n19 python3 main.py /mnt/photos -d /mnt/organized --gentle
+```
+
+In descending order of how much it actually helps:
+
+- **Read order, which is on by default even without `--gentle`.** Every phase
+  now reads its files sorted by `(device, inode)` instead of by directory
+  walk, which turns scattered access into something close to a sequential
+  sweep and collapses the number of mapping lookups. It attacks the cause
+  rather than the symptom, and it costs nothing: the scanner already `stat()`s
+  every file, so the sort key was being thrown away.
+- **Queue depth.** `--gentle` drops to a single reader. Eight workers at
+  20 MB/s is much harder on a cacheless controller than one at 160 MB/s; if
+  only one thing changes about pacing, this is the one worth changing.
+- **Fewer, larger reads.** Hashing switches from 64 KB to 4 MB chunks — the
+  same bytes in a sixty-fourth of the commands. Memory stays bounded either
+  way: one chunk at a time, never the whole file, and nothing is mmap'd.
+- **Pacing.** A 50 ms pause every 64 files gives the controller idle windows
+  for its own housekeeping. Real, and the smallest of the four.
+
+Two things this does **not** do, stated plainly because they matter more than
+anything above:
+
+- **It does not make the drive reliable.** It reduces the rate at which a
+  DRAM-less SSD wedges. Enabling HMB (`nvme.max_host_mem_size_mb=128` in
+  `/boot/firmware/cmdline.txt`) addresses the actual defect; a DRAM-equipped
+  SSD removes it.
+- **It is not a backup.** A library that exists in one place is one wedge away
+  from being a story about a library.
+
+A note on what *cannot* be made cheaper here, since it is the obvious thing to
+try: the standard dedup funnel adds a partial-hash stage between size
+grouping and full hashing, on the theory that camera files have near-unique
+sizes and most candidates die cheaply. This library does not behave that way.
+Of the 37,547 files that share a size with another, 36,699 turned out to be
+genuinely byte-identical — Google Takeout and iPhone copies of the same
+photos. Around 850 files would be eliminated by a prefix stage, about 2%, and
+every true duplicate still has to be read in full to be proven identical. The
+reading is largely irreducible; not doing it twice is where the win is.
 
 ## Sidecar files
 

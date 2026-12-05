@@ -33,7 +33,6 @@ Windows: download from ffmpeg.org and add to PATH
 import json
 import logging
 import re
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -42,6 +41,7 @@ from PIL import Image
 from PIL import Image, ExifTags
 from pillow_heif import register_heif_opener
 
+import ffprobe as ffprobe_runner
 from filekind import detect
 from models import FileRecord
 
@@ -271,54 +271,99 @@ MTIME_GRACE = timedelta(days=30)
 
 def _postdates_file(container_utc: datetime, record: FileRecord) -> bool:
     """True when the container's creation_time is later than the file's mtime."""
-    try:
-        mtime_utc = datetime.fromtimestamp(
-            record.path.stat().st_mtime, tz=timezone.utc)
-    except OSError:
+    epoch = record_mtime_epoch(record)
+    if epoch is None:
         return False        # can't tell; trust the container
+    # Both sides as real instants. Treating a local wall-clock reading as
+    # UTC would skew this by the machine's offset, which the 30-day grace
+    # would absorb — but a comparison that only survives because it is
+    # fuzzy is the kind that breaks when the grace is tightened.
+    mtime_utc = datetime.fromtimestamp(epoch, tz=timezone.utc)
     return container_utc > mtime_utc + MTIME_GRACE
 
 
-def read_video_metadata(record: FileRecord) -> None:
-    """Use ffprobe to read creation_time from video container."""
+def record_mtime_epoch(record: FileRecord) -> float | None:
+    """
+    The file's mtime as a POSIX timestamp, from the scanner's stat where
+    possible.
+
+    The scanner already stat()ed every file; reaching for the disk again
+    here would be a second metadata read per file, and on a drive whose
+    mapping tables are uncached that is not free.
+    """
+    if record.mtime_ns:
+        return record.mtime_ns / 1_000_000_000
     try:
-        cmd = [
-            "ffprobe", "-v", "quiet",
-            "-print_format", "json",
-            "-show_entries", "format_tags=creation_time",
-            str(record.path),
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        data = json.loads(result.stdout)
-        creation_time = data.get("format", {}).get("tags", {}).get("creation_time")
+        return record.path.stat().st_mtime
+    except OSError:
+        return None
 
-        if creation_time:
-            # ffprobe returns ISO 8601: "2023-04-15T14:32:01.000000Z"
-            aware = datetime.fromisoformat(creation_time.replace("Z", "+00:00"))
-            parsed = aware.replace(tzinfo=None)
-            if not is_plausible_date(parsed):
-                logging.debug(
-                    f"Ignoring sentinel container date {parsed} "
-                    f"for {record.path.name}"
-                )
-            elif _postdates_file(aware, record):
-                # A capture cannot happen after the file was last written.
-                # Bulk phone transfers rewrite the container and stamp it
-                # with the transfer time, which would file the clip months
-                # after it was shot; the mtime still holds the real date,
-                # so leave this to the fallback chain.
-                record.errors.append(
-                    f"Container date {parsed:%Y-%m-%d} postdates the file's "
-                    f"own mtime — treated as a transfer date, not a capture date"
-                )
-            else:
-                record.date_taken = parsed
-                record.data_source = "video_container"
 
-    except FileNotFoundError:
-        record.errors.append("ffprobe not found — install ffmpeg to read video dates")
-    except Exception as e:
-        record.errors.append(f"Video metadata read failed: {e}")
+def record_mtime(record: FileRecord) -> datetime | None:
+    """The file's mtime as a naive local datetime, for the date fallback."""
+    epoch = record_mtime_epoch(record)
+    return None if epoch is None else datetime.fromtimestamp(epoch)
+
+
+def read_video_metadata(record: FileRecord,
+                        probe: "ffprobe_runner.ProbeResult | None" = None) -> None:
+    """
+    Read creation_time out of the video container.
+
+    `probe` is an ffprobe result the caller has already paid for — the
+    examine phase runs ffprobe once per video and hands the same result
+    to this function and to the integrity check. Passing None runs it
+    here, which keeps this usable on its own for a single file.
+
+    A probe that could not run records nothing: the integrity check owns
+    reporting "ffprobe is missing" or "ffprobe timed out", and both
+    functions complaining about one cause would put the same sentence on
+    the record twice.
+    """
+    if probe is None:
+        probe = ffprobe_runner.probe(record.path)
+    if not probe.ran:
+        return
+
+    creation_time = probe.creation_time
+    if not creation_time:
+        return
+
+    try:
+        # ffprobe returns ISO 8601: "2023-04-15T14:32:01.000000Z"
+        aware = datetime.fromisoformat(creation_time.replace("Z", "+00:00"))
+    except ValueError as e:
+        record.errors.append(f"Unreadable container date {creation_time!r}: {e}")
+        return
+    if aware.tzinfo is None:
+        # No offset given: treat it as UTC, which is what ffprobe emits
+        # for every container that does carry one.
+        aware = aware.replace(tzinfo=timezone.utc)
+    # Keep the wall-clock reading rather than converting: a clip stamped
+    # 14:32+02:00 was shot at 14:32 where the camera stood, and that is
+    # the time the month folder should reflect. `aware` keeps the real
+    # instant for the mtime comparison below.
+    parsed = aware.replace(tzinfo=None)
+
+    if not is_plausible_date(parsed):
+        logging.debug(
+            f"Ignoring sentinel container date {parsed} "
+            f"for {record.path.name}"
+        )
+    elif _postdates_file(aware, record):
+        # A capture cannot happen after the file was last written.
+        # Bulk phone transfers rewrite the container and stamp it
+        # with the transfer time, which would file the clip months
+        # after it was shot; the mtime still holds the real date,
+        # so leave this to the fallback chain.
+        record.errors.append(
+            f"Container date {parsed:%Y-%m-%d} postdates the file's "
+            f"own mtime — treated as a transfer date, not a capture date"
+        )
+    else:
+        record.date_taken = parsed
+        record.data_source = "video_container"
+
 
 # -- Sidecar metadata (JSON) ---
 SIDECAR_SUFFIXES = [
@@ -385,23 +430,32 @@ def read_sidecar_metadata(record: FileRecord) -> None:
         record.errors.append(f"Sidecar read failed: {e}")
 
 # ── Public API ────────────────────────────────────────────────────────────────
-def enrich_metadata(record: FileRecord) -> FileRecord:
+def read_primary_metadata(record: FileRecord,
+                          probe: "ffprobe_runner.ProbeResult | None" = None) -> None:
     """
-    Fill in date_taken and camera info on a FileRecord.
-    Skips files that don't exist or are already known to be problematic.
-    """
-    if not record.exists or record.size_bytes == 0:
-        return record
+    Read the date out of the file itself: EXIF for images, container for
+    videos. Everything cheaper comes later, in apply_date_fallbacks.
 
+    Split out from enrich_metadata so the examine phase can interleave it
+    with the integrity check and share one ffprobe run between them.
+    """
     # Route on the file's actual content. A QuickTime video named .JPG
     # read as an image yields nothing and falls through to the mtime
     # fallback; read as video it gives up its real creation time.
     if detect(record) == "video":
-        read_video_metadata(record)
+        read_video_metadata(record, probe=probe)
     else:
         read_image_metadata(record)
 
-    # after read_video_metadata / read_image_metadata:
+
+def apply_date_fallbacks(record: FileRecord) -> FileRecord:
+    """
+    Fill in a date from everything outside the file's own payload:
+    sidecar, then filename, then folder, then mtime.
+
+    Reads at most one small JSON file, so it is safe to run after the
+    expensive phases and costs nothing on the common path.
+    """
     record.sidecar_path = find_sidecar(record.path)
     record.has_sidecar = record.sidecar_path is not None
 
@@ -422,8 +476,8 @@ def enrich_metadata(record: FileRecord) -> FileRecord:
             record.data_source = "folder"
 
     if record.date_taken is None:
-        mtime = datetime.fromtimestamp(record.path.stat().st_mtime)
-        if is_plausible_date(mtime):
+        mtime = record_mtime(record)
+        if mtime is not None and is_plausible_date(mtime):
             record.date_taken = mtime
             record.data_source = "file_modified"
             logging.debug(f"Using file modified date for: {record.path.name}")
@@ -436,6 +490,20 @@ def enrich_metadata(record: FileRecord) -> FileRecord:
 
     return record
 
+
+def enrich_metadata(record: FileRecord) -> FileRecord:
+    """
+    Everything known about one file's date, in one call.
+
+    The organizer's phases do not use this — they run the two halves
+    separately so the integrity check can share the video probe — but it
+    remains the honest way to enrich a single record, and the two halves
+    must stay composable into exactly this.
+    """
+    if not record.exists or record.size_bytes == 0:
+        return record
+    read_primary_metadata(record)
+    return apply_date_fallbacks(record)
 
 
 def test():
