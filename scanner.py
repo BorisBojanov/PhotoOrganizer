@@ -38,6 +38,15 @@ def check_file(path:Path) -> FileRecord:
     record.exists = True
     record.size_bytes = stat.st_size
 
+    # Keep the rest of the stat rather than throwing it away. st_ino and
+    # st_dev let later phases read files in physical order instead of
+    # directory order, and together with size and mtime they key the
+    # cache. All of it is already in hand here; asking for it again later
+    # would be another stat() per file.
+    record.st_dev = stat.st_dev
+    record.st_ino = stat.st_ino
+    record.mtime_ns = stat.st_mtime_ns
+
     # Check if the file is empty
     if stat.st_size == 0:
         record.errors.append("File is empty.")

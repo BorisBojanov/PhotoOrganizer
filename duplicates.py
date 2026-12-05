@@ -12,7 +12,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from config import HASH_ALGORITHM, HASH_CHUNK_SIZE
+from config import HASH_ALGORITHM
+from iopolicy import POLICY, io_order
 from models import FileRecord
 from progress import Progress, format_bytes
 
@@ -41,10 +42,17 @@ def hash_file(path: Path) -> str:
     never gets loaded into RAM all at once. Raises OSError, which is the
     caller's problem: the organizer wants to know, the hashing phase wants to
     record it on the file's own row.
+
+    The chunk size comes from the I/O policy rather than from a constant:
+    the same bytes read in 4 MB pieces instead of 64 KB pieces is a
+    sixty-fourth of the commands for a controller to service, which is
+    what a drive with no mapping cache is short of. Memory stays bounded
+    either way — one chunk at a time, never the file.
     """
     hasher = hashlib.new(HASH_ALGORITHM)
+    chunk_size = POLICY.chunk_size
     with open(path, "rb") as f:
-        while chunk := f.read(HASH_CHUNK_SIZE):
+        while chunk := f.read(chunk_size):
             hasher.update(chunk)
     return hasher.hexdigest()
 
@@ -121,7 +129,7 @@ def log_duplicate_summary(groups: dict[str, list[FileRecord]]) -> dict:
 
 
 def find_duplicates(records: list[FileRecord],
-                    workers: int = 8) -> dict[str, list[FileRecord]]:
+                    cache=None) -> dict[str, list[FileRecord]]:
     """
     Hash all healthy files and group them by hash.
     Returns only the groups that contain 2+ files (actual duplicates).
@@ -135,21 +143,39 @@ def find_duplicates(records: list[FileRecord],
             by_size[r.size_bytes].append(r)
 
     candidates = [r for group in by_size.values() if len(group) > 1 for r in group]
-    logging.info(f"{len(candidates)} files share a size with another — hashing those")
+
+    # A hash already in hand from a previous run is the whole reason the
+    # cache exists: this phase is where the bytes go. On this library it
+    # is 152 GB of reading, and the drive it reads from has wedged
+    # mid-phase, so a resumed run must not start over.
+    to_hash = io_order([r for r in candidates if not r.file_hash])
+    cached = len(candidates) - len(to_hash)
+    logging.info(
+        f"{len(candidates)} files share a size with another — hashing "
+        f"{len(to_hash)} of them"
+        + (f" ({cached} already hashed in an earlier run)" if cached else "")
+    )
 
     # Hashing reads every byte, so bytes — not file count — are the honest
     # measure of how far along we are.
-    progress = Progress("Hashing", len(candidates),
-                        total_bytes=sum(r.size_bytes for r in candidates))
+    progress = Progress("Hashing", len(to_hash),
+                        total_bytes=sum(r.size_bytes for r in to_hash))
 
     def _hash(record: FileRecord) -> None:
         try:
             record.file_hash = compute_hash(record)
+            if cache is not None and record.file_hash:
+                cache.record_hash(record)
         finally:
             progress.advance(record.size_bytes)
+            POLICY.pace()
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_hash, candidates))
+    if to_hash:
+        # One reader is the single most effective pacing change on a
+        # cacheless controller: queue depth, not throughput, is what
+        # makes it stall. POLICY decides; --gentle sets it to 1.
+        with ThreadPoolExecutor(max_workers=POLICY.io_workers) as pool:
+            list(pool.map(_hash, to_hash))
     progress.finish()
 
     by_hash = defaultdict(list)

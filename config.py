@@ -13,7 +13,15 @@ ALL_SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS # return a new se
 # Hashing
 
 HASH_ALGORITHM = "sha256"
+
+# Default read size for hashing. iopolicy raises this under --gentle:
+# fewer, larger commands are easier on a controller with no mapping
+# cache. Either way only one chunk is in memory at a time.
 HASH_CHUNK_SIZE = 65536 # 64KB
+
+# Where the run remembers what reading a file told it, so an interrupted
+# run does not re-read the library from the start.
+DEFAULT_CACHE_FILE = Path("photo_organizer_cache.sqlite3")
 
 
 # output folder names
